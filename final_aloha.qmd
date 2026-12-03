@@ -1,0 +1,376 @@
+---
+title: "Is Rescued Food being delivered to Oahu's Most Vulnerable Populations?"
+format: html
+editor: visual
+---
+
+Aloha Harvest is Hawaii's premier food rescue organization rescuing over 3 million pounds of food per year on just Oahu alone. For my final project, I used ACS data to map out Oahu's most vulnerable populations by census tracts. I explored different vulnerable populations including households getting SNAP benefits, total people under the poverty line, median household income, and households getting public assistance.
+
+# Load Libraries
+
+tidycensus- ACS data
+
+sf- For GIS, lets us handle spatial data
+
+mapboxapi- Isochrones
+
+tidygeocoder- Converts delivery addresses into map points
+
+raster- Tool to make grid
+
+fasterize- fills grid for isochrones
+
+exactextractr- averages fasterize fills to get isochrone times
+
+```{r}
+library(tidyverse)
+library(tidycensus)
+library(sf)
+library(mapboxapi)
+library(leaflet)
+library(tidygeocoder)
+library(raster)
+library(fasterize)
+library(exactextractr)
+```
+
+# Pulling our Census data
+
+To answer our RQ, the first step was pulling census tract data. Using tidycensus, I grabbed Oahu data and separated the island by census tracts. Using the listed variable codes, we were able to see how census tracts differ in relation to households on SNAP benefits, poverty status, median household income, household vehicle access and share of households getting cash welfare.
+
+```{r}
+oahu_tracts <- get_acs(
+  geography = "tract",
+  state = "HI",
+  county = "Honolulu",
+  year = 2023,
+  variables = c(households = "B22010_001",
+                snap_hh = "B22010_002",
+                pov_total = "B17001_001",
+                pov_below = "B17001_002",
+                med_income = "B19013_001",
+                pa_hh = "B19057_002",
+                no_veh = "B08201_002"),
+  output = "wide",
+  geometry = TRUE
+)
+
+oahu_tracts <- oahu_tracts %>%
+  mutate(snap_pct = snap_hhE / householdsE * 100,
+         pov_pct = pov_belowE / pov_totalE * 100,
+         pa_pct = pa_hhE / householdsE * 100,
+         no_veh_pct = no_vehE / householdsE * 100) %>%
+  st_transform(4326)
+```
+
+# Load our Data
+
+My dataset covers Aloha Harvest delivery data from this year. The data spans from January to October and covers donations to partner agencies that distribute rescued food to people in need. During this time period, Aloha Harvest made 2305 donations to partner agencies and rescued over 2296097 pounds of food.
+
+```{r}
+deliveries <- read_csv("data/practice_deliv_copy.csv")
+
+```
+
+I cleaned our data by filtering out Route E, or volunteer donations due to its typically negligible size. I also removed one time emergencies donations because I wanted to focus on typical donations, not one-timers. I totaled the poundage per organization for comparison in the analysis.
+
+```{r}
+#| label: geocode
+#| cache: true
+delivery_sites <- deliveries %>%
+  filter(`Service Resource: Name` != "Route E",
+         `Poundage Type` == "Rescued",
+         `Poundage Delivered` > 0,
+         !`Account Name` %in% c("Oahu Community Correctional Center", "Paradise Acres Pig Farm"),
+         !`Program Type` %in% "Emergency Response") %>%
+  mutate(address = paste(`Billing Street`, `Billing City`, "HI", `Billing Zip/Postal Code`)) %>%
+  group_by(`Account Name`, address) %>%
+  summarize(lbs = sum(`Poundage Delivered`),
+            deliveries = n()) %>%
+  filter(deliveries >= 2) %>%
+  ungroup() %>%
+  geocode(address = address, method = "arcgis") %>%
+  st_as_sf(coords = c("long", "lat"), crs = 4326)
+```
+
+I used isochrones to make a map to calculate the travel time that it took for drivers to reach the Aloha Harvest partner locations. I set the time range from 5 minutes to 1 hour.
+
+```{r}
+#| label: isochrones
+#| cache: true
+#| dependson: "geocode"
+delivery_isos <- mb_isochrone(delivery_sites, profile = "driving", time = seq(5, 60, 5))
+
+isos_proj <- st_transform(delivery_isos, 32604)
+template <- raster(isos_proj, resolution = 100)
+travel_surface <- fasterize(isos_proj, template, field = "time", fun = "min")
+```
+
+I filtered our Oahu tracts into tracts that actually have geometry data and tracts that have more than 50 households to avoid major swings from lower volume household tracts.
+
+```{r}
+tracts_proj <- oahu_tracts %>%
+  filter(!st_is_empty(geometry), householdsE >= 50) %>%
+  st_transform(32604)
+tracts_proj$drive_min <- exact_extract(travel_surface, tracts_proj, fun = "mean")
+
+sites_proj <- st_transform(delivery_sites, 32604)
+```
+
+Created gap_tracts to tell where vulnerable individuals are slipping through the cracks. Census tracts that placed in the ranked in the bottom 25% for SNAP and distance from a rescue location.
+
+```{r}
+gap_tracts <- tracts_proj %>%
+  filter(snap_pct >= quantile(snap_pct, 0.75, na.rm = TRUE),
+         drive_min >= quantile(drive_min, 0.75, na.rm = TRUE)) %>%
+  arrange(desc(drive_min))
+
+gap_tracts %>%
+  dplyr::select(NAME, snap_pct, pov_pct, no_veh_pct, drive_min)
+```
+
+# Distribution of donation receivers
+
+```{r}
+ggplot() +
+  geom_sf(data = tracts_proj, fill = "grey95", color = "grey70", linewidth = 0.1) +
+  geom_sf(data = sites_proj, aes(size = lbs), color = "blue", alpha = 0.6) +
+  scale_size_binned(breaks = c(5000, 20000, 100000), labels = scales::comma) +
+  labs(title = "Aloha Harvest receiving organizations",
+       subtitle = "Sized by pounds delivered, Jan–Aug 2026",
+       size = "Pounds delivered",
+       caption = "Source: Aloha Harvest") +
+  theme_void()
+```
+
+surface_df turns our raster data into a table
+
+# Distance from nearest receiving donation for all Oahu residents.
+
+```{r}
+surface_df <- as.data.frame(travel_surface, xy = TRUE)
+
+ggplot() +
+  geom_raster(data = surface_df, aes(x = x, y = y, fill = layer)) +
+  geom_sf(data = tracts_proj, fill = NA, color = "grey70", linewidth = 0.1) +
+  geom_sf(data = sites_proj, color = "white", size = 0.8) +
+  scale_fill_viridis_c(option = "plasma", na.value = "transparent") +
+  labs(title = "Drive time to the nearest receiving organization",
+       fill = "Minutes",
+       caption = "Source: Mapbox isochrones; Aloha Harvest") +
+  theme_void()
+```
+
+# Where is the need? 
+
+```{r}
+#| column: page
+#| fig-width: 12
+#| fig-height: 8
+need_long <- tracts_proj %>%
+  mutate(`SNAP %` = percent_rank(snap_pct),
+         `Poverty %` = percent_rank(pov_pct),
+         `Low income` = 1 - percent_rank(med_incomeE),
+         `Public assistance %` = percent_rank(pa_pct),
+         `No vehicle %` = percent_rank(no_veh_pct)) %>%
+  pivot_longer(c(`SNAP %`, `Poverty %`, `Low income`, `Public assistance %`, `No vehicle %`),
+               names_to = "measure", values_to = "need_rank")
+
+ggplot(need_long) +
+  geom_sf(aes(fill = need_rank), color = NA) +
+  facet_wrap(vars(measure), ncol = 3) +
+  scale_fill_distiller(palette = "Reds", direction = 1) +
+  labs(title = "Need by census tract",
+       subtitle = "Ranked from lowest (0) to highest (1) need",
+       fill = "Need rank",
+       caption = "Source: ACS 2023 5-year estimates") +
+  theme_void()
+```
+
+# We can see that most of the island is fairly consistent, with the variation mainly coming from the North.
+
+#Who is slipping through the cracks? Referencing a previous dataframe we made, this map displays which census tracts rank highest in SNAP usage and have highest driving times from the nearest donation location.
+
+```{r}
+ggplot() +
+  geom_sf(data = tracts_proj, fill = "grey95", color = "grey70", linewidth = 0.1) +
+  geom_sf(data = gap_tracts, fill = "red", color = "black", linewidth = 0.3) +
+  geom_sf(data = sites_proj, color = "blue", size = 0.8) +
+  labs(title = "Gap tracts: top 25% SNAP use and top 25% drive time",
+       caption = "Source: ACS 2023 5-year estimates; Mapbox; Aloha Harvest") +
+  theme_void()
+
+
+```
+
+```{r}
+#| column: page
+tracts_map <- tracts_proj %>%
+  mutate(snap_rank = percent_rank(snap_pct),
+         pov_rank = percent_rank(pov_pct),
+         inc_rank = 1 - percent_rank(med_incomeE),
+         pa_rank = percent_rank(pa_pct),
+         veh_rank = percent_rank(no_veh_pct)) %>%
+  st_transform(4326)
+gap_map <- st_transform(gap_tracts, 4326)
+
+rank_pal <- colorNumeric("Reds", c(0, 1))
+time_pal <- colorNumeric("plasma", tracts_map$drive_min)
+
+leaflet(height = 650) %>%
+  addMapboxTiles(style_id = "light-v9", username = "mapbox", scaling_factor = "0.5x") %>%
+  addMapPane("top", zIndex = 450) %>%
+  addPolygons(data = tracts_map, fillColor = ~rank_pal(snap_rank), fillOpacity = 0.7,
+              weight = 0.5, color = "white", group = "SNAP %",
+              label = ~paste0(NAME, " | SNAP: ", round(snap_pct), "%")) %>%
+  addPolygons(data = tracts_map, fillColor = ~rank_pal(pov_rank), fillOpacity = 0.7,
+              weight = 0.5, color = "white", group = "Poverty %",
+              label = ~paste0(NAME, " | Poverty: ", round(pov_pct), "%")) %>%
+  addPolygons(data = tracts_map, fillColor = ~rank_pal(inc_rank), fillOpacity = 0.7,
+              weight = 0.5, color = "white", group = "Low income",
+              label = ~paste0(NAME, " | Median income: $", med_incomeE)) %>%
+  addPolygons(data = tracts_map, fillColor = ~rank_pal(pa_rank), fillOpacity = 0.7,
+              weight = 0.5, color = "white", group = "Public assistance %",
+              label = ~paste0(NAME, " | Public assistance: ", round(pa_pct), "%")) %>%
+  addPolygons(data = tracts_map, fillColor = ~rank_pal(veh_rank), fillOpacity = 0.7,
+              weight = 0.5, color = "white", group = "No vehicle %",
+              label = ~paste0(NAME, " | No vehicle: ", round(no_veh_pct), "%")) %>%
+  addPolygons(data = tracts_map, fillColor = ~time_pal(drive_min), fillOpacity = 0.7,
+              weight = 0.5, color = "white", group = "Drive time",
+              label = ~paste0(NAME, " | Drive: ", round(drive_min), " min")) %>%
+  addPolygons(data = gap_map, fill = FALSE, color = "black", weight = 3,
+              group = "Gap tracts", options = pathOptions(pane = "top")) %>%
+  addCircleMarkers(data = delivery_sites, radius = 4, color = "blue", stroke = FALSE,
+                   fillOpacity = 0.8, label = ~`Account Name`, group = "Receiving orgs",
+                   options = pathOptions(pane = "top")) %>%
+  addLegend(pal = rank_pal, values = c(0, 1), title = "Need rank<br>(1 = highest)") %>%
+  addLegend(pal = time_pal, values = tracts_map$drive_min, title = "Drive time<br>(minutes)") %>%
+  addLayersControl(baseGroups = c("SNAP %", "Poverty %", "Low income",
+                                  "Public assistance %", "No vehicle %", "Drive time"),
+                   overlayGroups = c("Receiving orgs", "Gap tracts"),
+                   options = layersControlOptions(collapsed = FALSE))
+
+```
+
+```{r}
+oahu_places <- get_acs(
+  geography = "county subdivision",
+  state = "HI",
+  county = "Honolulu",
+  year = 2023,
+  variables = c(households = "B22010_001",
+                snap_hh = "B22010_002"),
+  output = "wide",
+  geometry = TRUE
+) %>%
+  st_transform(4326) %>%
+  st_crop(xmin = -158.30, ymin = 21.24, xmax = -157.63, ymax = 21.72)
+
+```
+
+```{r}
+place_food <- oahu_places %>%
+  filter(householdsE >= 50) %>%
+  st_join(delivery_sites) %>%
+  group_by(NAME, householdsE, snap_hhE) %>%
+  summarize(lbs = sum(lbs, na.rm = TRUE)) %>%
+  ungroup() %>%
+  mutate(lbs_per_snap = lbs / snap_hhE) %>%
+  arrange(lbs_per_snap)
+
+```
+
+```{r}
+
+data.frame(place = place_food$NAME,
+           snap_hh = place_food$snap_hhE,
+           lbs = place_food$lbs,
+           lbs_per_snap = round(place_food$lbs_per_snap))
+```
+
+```{r}
+island_avg <- sum(place_food$lbs) / sum(place_food$snap_hhE)
+round(island_avg)
+
+place_map <- place_food %>%
+  mutate(district = str_remove(NAME, " CCD.*"))
+
+ggplot(place_map) +
+  geom_sf(aes(fill = lbs_per_snap), color = "white") +
+  geom_sf_label(aes(label = paste0(district, "\n", round(lbs_per_snap), " lbs")), size = 3) +
+  scale_fill_gradient2(low = "firebrick", mid = "white", high = "steelblue",
+                       midpoint = island_avg,
+                       limits = c(island_avg - 30, island_avg + 30),
+                       oob = scales::squish) +
+  coord_sf(xlim = c(-158.30, -157.63), ylim = c(21.24, 21.72)) +
+  labs(title = "Rescued food per SNAP household by district",
+       subtitle = paste0("Red = below the island average (", round(island_avg), " lbs), blue = above"),
+       fill = "Lbs per\nSNAP household",
+       caption = "Source: Aloha Harvest, Jan–Aug 2026; ACS 2023 5-year estimates") +
+  theme_void()
+
+```
+
+```{r}
+#| column: page
+#| fig-width: 12
+#| fig-height: 8
+ggplot(need_long, aes(x = need_rank, y = drive_min)) +
+  geom_point(alpha = 0.4) +
+  facet_wrap(vars(measure), ncol = 3) +
+  labs(title = "Need vs. drive time to the nearest receiving organization",
+       x = "Need rank (0 = lowest, 1 = highest)",
+       y = "Average drive time (minutes)") +
+  theme_minimal()
+
+
+```
+
+```{r}
+cor.test(tracts_proj$snap_pct, tracts_proj$drive_min, method = "spearman")
+cor.test(tracts_proj$pov_pct, tracts_proj$drive_min, method = "spearman")
+cor.test(tracts_proj$med_incomeE, tracts_proj$drive_min, method = "spearman")
+cor.test(tracts_proj$pa_pct, tracts_proj$drive_min, method = "spearman")
+cor.test(tracts_proj$no_veh_pct, tracts_proj$drive_min, method = "spearman")
+
+
+```
+
+SNAP: neighborhoods with more families on food stamps tend to be closer to Aloha Harvest food sites. Poverty: poorer neighborhoods also tend to be closer. Income: richer neighborhoods tend to be farther away, the same story from the other side. Public assistance: neighborhoods with more families on cash welfare tend to be closer. No vehicle: neighborhoods where more people don't have cars are the closest of all. This is the strongest pattern, and it's good news, since those are the people who'd struggle most with distance.
+
+```{r}
+
+gap_check <- st_join(gap_tracts, st_make_valid(st_transform(place_map, 32604)), largest = TRUE)
+table(gap_check$district)
+```
+
+```{r}
+library(osmextract)
+```
+
+```{r}
+hawaii_points <- oe_get("Hawaii", layer = "points",
+                        extra_tags = c("amenity", "social_facility"))
+
+food_points <- hawaii_points %>%
+  filter(social_facility %in% c("food_bank", "soup_kitchen") |
+           amenity %in% c("food_bank", "food_sharing")) %>%
+  st_crop(xmin = -158.30, ymin = 21.24, xmax = -157.63, ymax = 21.72)
+
+nrow(food_points)
+food_points$name
+```
+
+To see whether other food providers could help fill the gap in ʻEwa, I searched OpenStreetMap for food banks, pantries and soup kitchens on Oʻahu, using the same approach as our coffee shop lab. Only one location was found, showing that OpenStreetMap does not capture most local food providers. A next step would be to use Hawaiʻi Foodbank's partner agency list, geocoded the same way as the Aloha Harvest delivery sites, to identify other organizations near the gap areas.
+
+What the 62 lbs means
+
+If Aloha Harvest split all its food perfectly evenly among every SNAP household on Oʻahu, each would get about 62 lbs over Jan–Aug 2026. So it's the "fair share" benchmark. Districts above 62 get more than their share, and districts below get less.
+
+island_avg \<- sum(place_food$lbs) / sum(place_food$snap_hhE)
+
+Total pounds across all 7 districts = 2,092,879 lbs ÷ Total SNAP households across all 7 districts = 33,816 = about 62 lbs per SNAP household Both totals are the sums of the lbs and snap_hhE columns in your 7-row table.
+
+Why not just average the 7 district numbers?
+
+Averaging 46, 56, 60, 61, 70, 74 and 157 gives about 75. That treats tiny Koʻolauloa (532 SNAP households) the same as Honolulu (14,979), so Koʻolauloa's 157 pulls the average up unfairly. Dividing total by total weights each district by how many SNAP households it actually has, so it's the true island-wide rate.
