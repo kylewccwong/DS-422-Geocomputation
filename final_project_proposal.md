@@ -53,14 +53,21 @@ What methods will you actually run? For example, image segmentation, spatial sta
  
 Give the link below. Add a sentence or two on why each source is relevant to your project.
  
-1. 
+1. Assessing Changes in Food Pantry Access after Extreme Events. Agriculture and Human Values
+    https://par.nsf.gov/servlets/purl/10505084
+
+   This is a similar study to my research question that used GIS to evaluate travel distance to food pantries.
+
+2. Geospatial Determinants of Food Pantry Access in the Mid-Ohio Farmacy Program. Preventing Chronic Disease
+
+  https://www.cdc.gov/pcd/issues/2023/23_0155.htm
+
+  Paper analyzed the affect that distance had on access to food for food insecure people. 
  
-2. 
- 
-3. 
- 
-4. 
- 
-5. 
+ 3. The State of Food Insecurity in Hawaiʻi 2024–2025.
+
+   https://hawaiifoodbank.org/who-we-are/food-insecurity/page/3/ 
+
+ Not a study or research article, but short report on food insecurity in Hawai'i.
  
 ---
